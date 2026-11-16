@@ -138,17 +138,52 @@ def alokasi_po(qty_list, po_list, qty_field, used_field, price_field, bap_list=N
     order_ref = " / ".join(urutan)
     return items, po_splits, order_ref
 
-def patch_and_run(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items, po_splits=None):
+_BULAN_INDO = ["", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+               "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
+
+
+def _tgl_indo(s):
+    """'2026-11-16' -> '16 November 2026' (format cetak invoice).
+    Format lain (mis. '16 November 2026' dari bot Telegram) dikembalikan apa adanya."""
+    from datetime import datetime
+    try:
+        d = datetime.strptime(str(s).strip(), "%Y-%m-%d")
+        return "%d %s %d" % (d.day, _BULAN_INDO[d.month], d.year)
+    except Exception:
+        return s
+
+
+def _ganti_cust_addr(src, cust_addr):
+    """Ganti blok CUST_ADDR = [...] di salinan invoice_dkp.py dengan alamat dari PO.
+
+    16 Nov 2026: dulu patch_and_run TIDAK mengganti CUST_ADDR, sehingga invoice_dkp.py
+    selalu mencetak alamat bawaannya (alamat ITCI) -- kasus Inv 094/098/101/107/118 Adindo.
+    json.dumps dipakai supaya alamat bertanda kutip tetap jadi kode Python yang sah.
+    Gagal keras (invoice tidak dibuat) kalau alamat kosong atau blok tidak ditemukan."""
+    baris = [str(a) for a in (cust_addr or []) if str(a).strip()]
+    if not baris:
+        raise RuntimeError("Alamat customer kosong -- invoice tidak dibuat.")
+    pola = r'^CUST_ADDR\s*=\s*\[.*?\]'
+    if len(re.findall(pola, src, flags=re.MULTILINE | re.DOTALL)) != 1:
+        raise RuntimeError("Blok CUST_ADDR di invoice_dkp.py tidak ditemukan tepat 1x -- invoice tidak dibuat.")
+    isi = "CUST_ADDR = [\n" + "".join(
+        "    %s,\n" % json.dumps(a, ensure_ascii=False) for a in baris) + "]"
+    return re.sub(pola, lambda m: isi, src, count=1, flags=re.MULTILINE | re.DOTALL)
+
+
+def patch_and_run(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items, po_splits=None, satuan="kg"):
     with open(INVOICE_SCRIPT) as f:
         src = f.read()
     def replace_var(s, var, new_val):
         return re.sub(rf'^({var}\s*=\s*).*$', rf'\g<1>{new_val}', s, flags=re.MULTILINE)
     src = replace_var(src, 'INV_NO',   f'"{inv_no}"')
-    src = replace_var(src, 'INV_DATE', f'"{inv_date}"')
+    src = replace_var(src, 'INV_DATE', json.dumps(_tgl_indo(inv_date)))
     src = replace_var(src, 'NO_BAP',   f'"{no_bap}"')
     src = replace_var(src, 'SITE',     f'"{site}"')
     src = replace_var(src, 'NO_PO',    f'"{no_po}"')
     src = replace_var(src, 'CUSTOMER', f'"{customer}"')
+    src = _ganti_cust_addr(src, cust_addr)
+    src = replace_var(src, 'SATUAN',   f'"{satuan}"')
     if po_splits:
         splits_str = "[" + ", ".join(f'(\"{p}\", {q})' for p, q in po_splits) + "]"
         src = re.sub(r'^PO_SPLITS\s*=\s*\[.*?\]', f'PO_SPLITS = {splits_str}',
@@ -308,6 +343,7 @@ def main():
     # Tidak ada lagi alamat default diam-diam -- dulu default ini (alamat ITCI) ikut
     # tercetak di invoice Adindo (Inv 094-101) tanpa ada yang sadar.
     cust_addr = data.get("cust_addr") or po1.get("cust_addr")
+    satuan = (data.get("satuan") or po1.get("satuan") or "kg")
     if not cust_addr:
         print(json.dumps({"status":"error","message":
             f"PO {po1.get('po_no')} ({site}) belum punya alamat customer. "
@@ -328,7 +364,7 @@ def main():
         print(json.dumps({"status":"error","message":str(e)}))
         sys.exit(1)
     no_po = order_ref
-    stdout, stderr, rc = patch_and_run(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items, po_splits)
+    stdout, stderr, rc = patch_and_run(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items, po_splits, satuan)
 
     # BUG BESAR (ditemukan 14 Juli 2026 lewat uji nyata owner):
     # Dulu baris ini HANYA memeriksa stderr. Padahal invoice_dkp.py / invoice_kks.py
