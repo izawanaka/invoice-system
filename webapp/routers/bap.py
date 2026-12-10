@@ -349,6 +349,11 @@ def _proses_ocr_latar(nota_id, nama, data, badan_usaha_kode):
         conn.close()
 
 
+# 10 Des 2026: batas tunggu OCR latar sebelum baris 'antre' dicatat 'gagal'.
+# Normal 1 BAP 3 halaman ~90-110 dtk; klien sendiri berhenti menunggu di 5 menit.
+BATAS_ANTRE_MENIT = 10
+
+
 @router.get("/nota/{nota_id}/status", response_model=schemas.BAPNotaStatusOut)
 def status_bap_nota(
     nota_id: int,
@@ -359,11 +364,30 @@ def status_bap_nota(
     lagi; 'selesai' -> field 'nota' sudah berisi hasil lengkap; 'gagal' -> tampilkan
     ocr_error apa adanya ke owner."""
     cur = conn.cursor()
-    cur.execute("SELECT status_ocr, ocr_error FROM app_bap_nota WHERE id = %s", (nota_id,))
+    # 10 Des 2026: 'antre' tidak boleh abadi. Kalau proses OCR latar mati di tengah
+    # (API di-restart, mesin OCR macet), baris tetap 'antre' selamanya. Lewat batas,
+    # baris dicatat 'gagal' dgn pesan jelas. Kalau OCR ternyata selesai belakangan,
+    # _proses_ocr_latar tetap menimpanya jadi 'selesai' (hasil tidak hilang).
+    cur.execute(
+        "SELECT status_ocr, ocr_error, "
+        "(status_ocr = 'antre' AND created_at < now() - make_interval(mins => %s)) "
+        "FROM app_bap_nota WHERE id = %s",
+        (BATAS_ANTRE_MENIT, nota_id),
+    )
     r = cur.fetchone()
     if not r:
         raise HTTPException(status_code=404, detail="Nota BAP tidak ditemukan")
-    status, pesan = r
+    status, pesan, kadaluarsa = r
+    if kadaluarsa:
+        pesan = (f"Pembacaan OCR melebihi batas {BATAS_ANTRE_MENIT} menit. Berkas sudah "
+                 "tersimpan di daftar BAP -- periksa isinya, atau hapus arsip ini lalu unggah ulang.")
+        cur.execute(
+            "UPDATE app_bap_nota SET status_ocr = 'gagal', ocr_error = %s "
+            "WHERE id = %s AND status_ocr = 'antre'",
+            (pesan, nota_id),
+        )
+        conn.commit()
+        status = "gagal"
     return schemas.BAPNotaStatusOut(
         id=nota_id,
         status_ocr=status,

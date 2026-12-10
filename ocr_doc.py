@@ -162,16 +162,27 @@ def bagian_dari_berkas(nama, data):
         bagian.append({"type": "image", "source": {"type": "base64",
                        "media_type": mime, "data": base64.b64encode(data).decode()}})
     else:
-        with open("/tmp/doc.pdf", "wb") as f:
-            f.write(data)
-        subprocess.run(["pdftoppm", "-r", "200", "-png", "-l", "3",   # 30 Sep 2026: 3 halaman, 200 dpi
-                        "/tmp/doc.pdf", "/tmp/doc_p"], check=True, capture_output=True)
-        for hal in ("1", "2", "3"):
-            p = f"/tmp/doc_p-{hal}.png"
-            if os.path.exists(p):
+        # 10 Des 2026: folder sementara UNIK per panggilan, dihapus otomatis sesudahnya.
+        # Dulu nama tetap /tmp/doc.pdf + /tmp/doc_p-N.png dan tidak pernah dibersihkan:
+        # PDF 1 halaman ikut membawa halaman 2-3 sisa dokumen SEBELUMNYA ke OCR (kasus
+        # nota 59: ocr_json memuat po_no 4500279687 dari PO yang di-OCR 23 Okt), dan dua
+        # unggahan bersamaan bisa saling menimpa berkas.
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="ocrdoc_") as tmp:
+            pdf = os.path.join(tmp, "doc.pdf")
+            with open(pdf, "wb") as f:
+                f.write(data)
+            subprocess.run(["pdftoppm", "-r", "200", "-png", "-l", "3",   # 30 Sep 2026: 3 halaman, 200 dpi
+                            pdf, os.path.join(tmp, "p")], check=True, capture_output=True)
+            # pdftoppm menamai p-1.png, atau p-01.png bila PDF >= 10 halaman -> urut per angka.
+            halaman = [n for n in os.listdir(tmp) if n.startswith("p-") and n.endswith(".png")]
+            halaman.sort(key=lambda n: int(n[2:-4]))
+            for n in halaman:
+                with open(os.path.join(tmp, n), "rb") as fh:
+                    isi = fh.read()
                 bagian.append({"type": "image", "source": {"type": "base64",
                                "media_type": "image/png",
-                               "data": base64.b64encode(open(p, "rb").read()).decode()}})
+                               "data": base64.b64encode(isi).decode()}})
     return bagian
 
 
