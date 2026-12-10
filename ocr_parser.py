@@ -268,6 +268,91 @@ def baca_bap_kks(rows):
     d["nopol"] = ", ".join(plat_nomor(teks))
     return d
 
+# ------------------------------------------------------------------ BAP m3 Adindo (Sebakis/Sesayap)
+# 10 Des 2026: sejak PO Adindo berganti satuan m3 (PO 4500279691 Sebakis, 4500279687 Sesayap),
+# BAP Adindo berbentuk tabel 'Karung | Karung/m3 | Total (m3)' tanpa 'Berat Bersih'. Bentuk kg
+# lama TETAP dibaca baca_bap_kg (tidak diubah).
+
+def _adindo_m3(teks):
+    """True kalau halaman BAP Adindo memakai tabel m3 dan tidak memuat 'Berat Bersih' (kg)."""
+    return bool(re.search(r"(?i)karung\s*/\s*m\s*[3³]", teks)
+                and re.search(r"(?i)total\s*\(\s*m\s*[3³]", teks)
+                and not re.search(r"(?i)berat\s*bersih", teks))
+
+
+def baca_bap_adindo_m3(rows):
+    """Baris kiriman: '<karung> <karung per m3> <m3>', mis. '406 9.3 43.6'.
+    Pengecekan silang (semua harus lolos untuk 'high'):
+      - tiap baris: karung / (karung per m3) ~ m3 (toleransi 2%, rasio di BAP dibulatkan 1 desimal)
+      - jumlah m3 semua baris = Total m3 di dokumen (selisih <= 0,15)
+      - jumlah karung semua baris = Total karung di dokumen
+    Total tidak cocok -> qty dikosongkan + 'low' (tidak menebak), angka keduanya ditulis di catatan."""
+    teks = " ".join(r["teks"] for r in rows)
+    d = kosong("BAP", "medium", template="bap_adindo")
+    d["customer"] = "PT Adindo Hutani Lestari"
+    d["no_bap"] = _no_bap(rows)
+    d["tanggal"] = tanggal_dari(teks)
+    catatan = []
+    m = re.fullmatch(r"\d{3}/NS[RY][-/](SBS|SSP)/([0-9]{1,2}|[IVX]+)/20\d{2}", d["no_bap"] or "")
+    if m:
+        d["site"] = KODE_PLANT[m.group(1)]
+    else:
+        catatan.append(f"nomor BAP tidak cocok pola: '{d['no_bap']}'")
+        d["no_bap"] = ""
+
+    jml_karung, jml_m3, n_baris = 0, 0.0, 0
+    total_teks = None          # 'Total : 170.1 M3'
+    angka_total = []           # angka di baris tabel 'Total 1,603 37.8 170.1'
+    for r in rows:
+        t = re.sub(r"\b\d{1,2}-[A-Za-z]{3}-\d{2,4}\b", " ", r["teks"])          # buang tanggal '4-Dec-26'
+        if re.match(r"\s*TOTAL\b", r["teks"], re.I):
+            m2 = re.search(r"(?i)total\s*:?\s*([\d.,]+)\s*m\s*[3³]", r["teks"])
+            if m2:
+                total_teks = angka(m2.group(1))
+            else:
+                angka_total += [n for n in (angka(x) for x in re.findall(r"\d[\d.,]*", t)) if n is not None]
+            continue
+        token = re.findall(r"\d[\d.,]*", t)
+        for i in range(len(token) - 2):
+            k, ra, m3 = angka(token[i]), angka(token[i + 1]), angka(token[i + 2])
+            if None in (k, ra, m3) or not m3:
+                continue
+            if not (float(k).is_integer() and 50 <= k <= 5000):
+                continue
+            if not re.search(r"[.,]", token[i + 1]) or not (1 <= ra <= 20):   # rasio selalu berdesimal
+                continue
+            if abs(k / ra - m3) <= max(0.02 * m3, 0.2):
+                jml_karung += int(k); jml_m3 += m3; n_baris += 1
+                break
+    jml_m3 = round(jml_m3, 2)
+
+    total_karung = max((n for n in angka_total if n >= 50 and float(n).is_integer()), default=None)
+    calon = [n for n in angka_total if n != total_karung]
+    total_tabel = min(calon, key=lambda n: abs(n - jml_m3)) if calon and n_baris else None
+    total_m3 = total_teks if total_teks is not None else total_tabel
+    d["nopol"] = ", ".join(plat_nomor(" ".join(r["teks"] for r in rows if not re.match(r"\s*TOTAL", r["teks"], re.I))))
+
+    if n_baris == 0:
+        d["confidence"] = "low"
+        catatan.append("baris karung / (karung per m3) = m3 tidak ditemukan")
+    elif total_m3 is None:
+        d["qty_m3"], d["jumlah_sak"] = jml_m3, jml_karung          # tanpa Total: jumlah baris, tetap 'medium'
+        catatan.append("Total m3 tidak ditemukan, qty = jumlah baris")
+    else:
+        m3_cocok = abs(total_m3 - jml_m3) <= 0.15 and (total_tabel is None or abs(total_tabel - total_m3) <= 0.15)
+        sak_cocok = total_karung is None or int(total_karung) == jml_karung
+        if m3_cocok and sak_cocok:
+            d["qty_m3"] = total_m3
+            d["jumlah_sak"] = int(total_karung or jml_karung)
+            if d["no_bap"] and total_karung is not None:
+                d["confidence"] = "high"
+        else:
+            d["confidence"] = "low"
+            catatan.append(f"jumlah baris {jml_m3} m3 / {jml_karung} karung tidak sama dengan Total "
+                           f"{total_m3} m3 / {int(total_karung) if total_karung else '-'} karung -- isi manual")
+    d["catatan"] = "; ".join(catatan)
+    return d
+
 # ------------------------------------------------------------------ PO format SAP (Itci & Adindo)
 
 def baca_po(rows):
@@ -327,6 +412,8 @@ def baca_halaman(baris):
     template = kenali(teks)
     if template == "po_sap":
         d = baca_po(rows)
+    elif template == "bap_adindo" and _adindo_m3(teks):     # 10 Des 2026: BAP Adindo satuan m3
+        d = baca_bap_adindo_m3(rows)
     elif template in ("bap_itci", "bap_adindo"):
         d = baca_bap_kg(rows, template)
     elif template == "bap_kks":
