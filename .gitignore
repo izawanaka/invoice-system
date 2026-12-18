@@ -44,3 +44,7 @@ invoices_export.json
 apply_fix_pajak.sh
 .google_oauth.json
 backups/
+
+# D-12 18 Des 2026: dokumen bisnis & cadangan tidak pernah masuk git
+po_docs/
+*.bak-*
