@@ -1,10 +1,12 @@
 import os
+import json
+import threading
 import uuid
 from typing import List, Optional
 
 import psycopg2
 
-from fastapi import (APIRouter, Depends, File, Form, HTTPException, Query, UploadFile,
+from fastapi import (APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile,
                      status)
 from fastapi.responses import FileResponse
 
@@ -164,6 +166,9 @@ def create_po(
     if cur.fetchone() is not None:
         raise HTTPException(status_code=409, detail=f"PO {body.po_no} sudah ada untuk badan usaha ini")
 
+    satuan_norm = (body.satuan or "").strip().lower().replace("m³", "m3")
+    if satuan_norm not in ("kg", "m3"):
+        raise HTTPException(status_code=400, detail="Satuan harus kg atau m3 (dikirim: " + str(body.satuan) + ")")
     try:
         cur.execute(
             "INSERT INTO purchase_orders "
@@ -172,7 +177,7 @@ def create_po(
             "VALUES (%s, %s, %s, %s, %s, 0, %s, %s, %s, %s, 'aktif', %s, %s, %s) "
             "RETURNING id, created_at",
             (
-                bu_id, body.po_no, body.site, body.customer, body.total_qty, body.satuan,
+                bu_id, body.po_no, body.site, body.customer, body.total_qty, satuan_norm,
                 body.harga_satuan, body.cust_addr, body.payment_terms,
                 body.tgl_masuk, body.catatan, body.warning_threshold_pct,
             ),
@@ -205,7 +210,7 @@ def create_po(
 
     return schemas.POOut(
         id=new_id, badan_usaha_kode=kode_upper, po_no=body.po_no, site=body.site,
-        customer=body.customer, total_qty=body.total_qty, used_qty=0, satuan=body.satuan,
+        customer=body.customer, total_qty=body.total_qty, used_qty=0, satuan=satuan_norm,
         harga_satuan=body.harga_satuan, status="aktif", tgl_masuk=body.tgl_masuk,
         catatan=body.catatan, warning_threshold_pct=body.warning_threshold_pct,
         created_at=created_at,
@@ -218,42 +223,122 @@ def create_po(
 # (di atas) setelah user meninjau/melengkapi hasil ekstraksi ini di web (aturan
 # owner: "selalu tanya ke user sebelum lanjut" utk field yang tidak yakin).
 
-@router.post("/ocr", response_model=schemas.POOcrOut)
+_po_ocr_lock = threading.Lock()
+
+# 18 Des 2026: PDF PO 3 halaman (PO 4500284458) butuh +-6,5 menit di ocr-paddle,
+# sedangkan batas lama 5 menit -> layar menyatakan gagal padahal OCR masih jalan dan
+# hasilnya tersimpan 1,5 menit kemudian. Batas kini 20 menit sejak unggah (termasuk
+# antre di belakang OCR lain); frontend (api.ts ocrExtractPO) memakai batas yang sama.
+BATAS_OCR_PO_MENIT = 20
+# token -> teks kemajuan ("halaman 2 dari 3"). Cukup di memori: uvicorn 1 proses, dan
+# kalau API restart job latar ikut hilang (status tetap tertangkap batas waktu di atas).
+_po_ocr_progres = {}
+
+
+def _simpan_po_ocr_job(token, status_val, hasil=None, error=None):
+    # Tulis status job ke DB lewat koneksi sendiri (dipanggil dari latar).
+    conn = db_helper.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE app_po_ocr_job SET status=%s, hasil=%s, error=%s WHERE token=%s",
+            (status_val, json.dumps(hasil) if hasil is not None else None, error, token),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _proses_ocr_po_latar(token, filename, data, badan_usaha_kode):
+    # OCR SETELAH respons Fase-1 terkirim (BackgroundTasks -> threadpool).
+    # Mesin ocr-paddle CPU-bound 2 core -> OCR dijalankan satu-satu (lock).
+    def _catat_progres(i, n):
+        _po_ocr_progres[token] = "halaman %d dari %d" % (i, n)
+
+    try:
+        with _po_ocr_lock:
+            _simpan_po_ocr_job(token, "proses")
+            hasil = po_ocr.ekstrak_po(filename or "dokumen.jpg", data, progres=_catat_progres)
+        if badan_usaha_kode and hasil.get("po_no"):
+            conn = db_helper.get_conn()
+            try:
+                bu_id, _ = _get_badan_usaha(conn, badan_usaha_kode)
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT id FROM purchase_orders WHERE badan_usaha_id=%s AND po_no=%s",
+                    (bu_id, hasil["po_no"]),
+                )
+                hasil["po_no_sudah_ada"] = cur.fetchone() is not None
+            except Exception:
+                hasil["po_no_sudah_ada"] = None
+            finally:
+                conn.close()
+        _simpan_po_ocr_job(token, "selesai", hasil=hasil)
+    except Exception as e:
+        _simpan_po_ocr_job(token, "gagal", error="Gagal membaca dokumen: %s" % e)
+    finally:
+        _po_ocr_progres.pop(token, None)
+
+
+@router.post("/ocr", response_model=schemas.POOcrJobOut, status_code=status.HTTP_202_ACCEPTED)
 async def ocr_po(
+    background: BackgroundTasks,
     file: UploadFile = File(...),
     badan_usaha_kode: Optional[str] = Form(default=None),
     conn=Depends(get_db),
     user: security.CurrentUser = Depends(security.get_current_user),
 ):
+    # FASE 1 (dua-fase, pola BAP Aturan #22): simpan job 'antre', balas SEKETIKA
+    # dgn token; OCR jalan di latar; klien polling GET /po/ocr/status?token=.
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="File kosong")
     if len(data) > 20 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="File terlalu besar (maks 20 MB)")
+    cur = conn.cursor()
+    cur.execute("DELETE FROM app_po_ocr_job WHERE created_at < now() - interval '2 hours'")
+    bu_id = None
+    if badan_usaha_kode:
+        bu_id, _ = _get_badan_usaha(conn, badan_usaha_kode)
+    token = uuid.uuid4().hex
+    cur.execute(
+        "INSERT INTO app_po_ocr_job (token, badan_usaha_id, filename, status) "
+        "VALUES (%s,%s,%s,'antre')",
+        (token, bu_id, file.filename),
+    )
+    conn.commit()
+    background.add_task(_proses_ocr_po_latar, token, file.filename, data, badan_usaha_kode)
+    return schemas.POOcrJobOut(token=token, status="antre")
 
-    try:
-        hasil = po_ocr.ekstrak_po(file.filename or "dokumen.jpg", data)
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Gagal membaca dokumen: {e}")
 
-    # Kalau badan usaha & po_no sama-sama diketahui, kabari dini kalau PO ini
-    # sudah ada -- pengecekan FINAL & mengikat tetap di POST /po (409) saat
-    # user menyimpan, ini cuma info tambahan di pratinjau.
-    if badan_usaha_kode and hasil.get("po_no"):
-        try:
-            bu_id, _ = _get_badan_usaha(conn, badan_usaha_kode)
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT id FROM purchase_orders WHERE badan_usaha_id = %s AND po_no = %s",
-                (bu_id, hasil["po_no"]),
-            )
-            hasil["po_no_sudah_ada"] = cur.fetchone() is not None
-        except HTTPException:
-            raise
-        except Exception:
-            hasil["po_no_sudah_ada"] = None
-
-    return schemas.POOcrOut(**hasil)
+@router.get("/ocr/status", response_model=schemas.POOcrStatusOut)
+def status_ocr_po(
+    token: str,
+    conn=Depends(get_db),
+    user: security.CurrentUser = Depends(security.get_current_user),
+):
+    # FASE 3: klien tanya tiap 2 dtk. 'antre' (menunggu OCR lain) / 'proses' (sedang
+    # dibaca) -> tanya lagi, 'progres' berisi kemajuan; 'selesai' -> 'hasil' berisi
+    # POOcrOut; 'gagal' -> 'error'. Belum selesai > BATAS_OCR_PO_MENIT -> timeout.
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT status, hasil, error, (created_at < now() - interval '1 minute' * %s) "
+        "FROM app_po_ocr_job WHERE token = %s", (BATAS_OCR_PO_MENIT, token))
+    row = cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Token OCR tidak ditemukan / kedaluwarsa")
+    st, hasil, error, kadaluarsa = row
+    if st in ("antre", "proses") and kadaluarsa:
+        return schemas.POOcrStatusOut(
+            status="gagal",
+            error="OCR melebihi batas waktu (%d menit). Unggah ulang." % BATAS_OCR_PO_MENIT)
+    progres = None
+    if st == "antre":
+        progres = "menunggu antrean OCR"
+    elif st == "proses":
+        progres = _po_ocr_progres.get(token) or "menyiapkan halaman"
+    hasil_obj = schemas.POOcrOut(**hasil) if (st == "selesai" and hasil) else None
+    return schemas.POOcrStatusOut(status=st, error=error, hasil=hasil_obj, progres=progres)
 
 
 # ---------- Arsip scan PO asli dari customer ----------

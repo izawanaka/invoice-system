@@ -129,6 +129,18 @@ export interface POOcrOut {
 }
 
 
+export interface POOcrJobOut {
+  token: string;
+  status: string;
+}
+
+export interface POOcrStatusOut {
+  status: string;
+  error?: string | null;
+  hasil?: POOcrOut | null;
+  progres?: string | null;
+}
+
 export interface BAPOut {
   id: number;
   badan_usaha_kode: string;

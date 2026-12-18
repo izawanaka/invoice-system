@@ -91,6 +91,7 @@ function POContent() {
   const [ocrDialogOpen, setOcrDialogOpen] = React.useState(false);
   const [ocrFile, setOcrFile] = React.useState<File | null>(null);
   const [ocrLoading, setOcrLoading] = React.useState(false);
+  const [ocrProgres, setOcrProgres] = React.useState("");
   const [ocrResult, setOcrResult] = React.useState<POOcrOut | null>(null);
   const [ocrForm, setOcrForm] = React.useState<POCreateRequest>(EMPTY_FORM);
   const [ocrSubmitting, setOcrSubmitting] = React.useState(false);
@@ -159,7 +160,8 @@ function POContent() {
     }
     setOcrLoading(true);
     try {
-      const hasil = await ocrExtractPO(ocrFile, ocrForm.badan_usaha_kode || undefined);
+      setOcrProgres("");
+      const hasil = await ocrExtractPO(ocrFile, ocrForm.badan_usaha_kode || undefined, setOcrProgres);
       setOcrResult(hasil);
       setOcrForm((f) => ({
         ...f,
@@ -181,6 +183,7 @@ function POContent() {
       toast.error(err instanceof ApiError ? err.message : "Gagal membaca dokumen.");
     } finally {
       setOcrLoading(false);
+      setOcrProgres("");
     }
   }
 
@@ -323,7 +326,7 @@ function POContent() {
                     type="number"
                     step="any"
                     required
-                    value={form.total_qty}
+                    value={form.total_qty === 0 ? "" : form.total_qty} placeholder="0" onFocus={(e) => e.target.select()}
                     onChange={(e) => setForm((f) => ({ ...f, total_qty: Number(e.target.value) }))}
                   />
                 </div>
@@ -343,7 +346,7 @@ function POContent() {
                     type="number"
                     step="any"
                     required
-                    value={form.harga_satuan}
+                    value={form.harga_satuan === 0 ? "" : form.harga_satuan} placeholder="0" onFocus={(e) => e.target.select()}
                     onChange={(e) => setForm((f) => ({ ...f, harga_satuan: Number(e.target.value) }))}
                   />
                 </div>
@@ -443,7 +446,9 @@ function POContent() {
                 </div>
                 <DialogFooter>
                   <Button type="button" disabled={ocrLoading || !ocrFile} onClick={handleOcrExtract}>
-                    {ocrLoading ? "Membaca dokumen..." : "Baca & Ekstrak"}
+                    {ocrLoading
+                      ? `Membaca dokumen... ${ocrProgres ? `(${ocrProgres})` : "(PDF bisa beberapa menit)"}`
+                      : "Baca & Ekstrak"}
                   </Button>
                 </DialogFooter>
               </div>
@@ -526,7 +531,7 @@ function POContent() {
                       step="any"
                       required
                       className={!ocrForm.total_qty ? "border-destructive" : undefined}
-                      value={ocrForm.total_qty}
+                      value={ocrForm.total_qty === 0 ? "" : ocrForm.total_qty} placeholder="0" onFocus={(e) => e.target.select()}
                       onChange={(e) => setOcrForm((f) => ({ ...f, total_qty: Number(e.target.value) }))}
                     />
                   </div>
@@ -553,7 +558,7 @@ function POContent() {
                       step="any"
                       required
                       className={!ocrForm.harga_satuan ? "border-destructive" : undefined}
-                      value={ocrForm.harga_satuan}
+                      value={ocrForm.harga_satuan === 0 ? "" : ocrForm.harga_satuan} placeholder="0" onFocus={(e) => e.target.select()}
                       onChange={(e) => setOcrForm((f) => ({ ...f, harga_satuan: Number(e.target.value) }))}
                     />
                   </div>

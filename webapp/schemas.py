@@ -159,6 +159,20 @@ class POOcrOut(BaseModel):
     po_no_sudah_ada: Optional[bool] = None
 
 
+class POOcrJobOut(BaseModel):
+    # Balasan Fase-1 POST /po/ocr: token untuk polling; OCR masih berjalan di latar.
+    token: str
+    status: str = "antre"
+
+
+class POOcrStatusOut(BaseModel):
+    # Balasan GET /po/ocr/status: status proses + hasil kalau sudah selesai.
+    status: str
+    error: Optional[str] = None
+    hasil: Optional[POOcrOut] = None
+    progres: Optional[str] = None  # 18 Des 2026: "halaman 2 dari 3" / "menunggu antrean OCR"
+
+
 class POOut(BaseModel):
     id: int
     badan_usaha_kode: str

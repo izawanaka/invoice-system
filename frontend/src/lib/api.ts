@@ -21,6 +21,8 @@ import type {
   PODocOut,
   POInvoiceCutOut,
   POOcrOut,
+  POOcrJobOut,
+  POOcrStatusOut,
   POSisaOut,
   UserCreateRequest,
   UserCreateResult,
@@ -252,11 +254,38 @@ export function createPO(body: POCreateRequest) {
 // Ekstraksi OCR dari foto/scan PO (Fase 2, 30 Jul 2026) -- HANYA pratinjau,
 // belum tersimpan ke DB. badanUsahaKode opsional: kalau diisi, backend ikut
 // mengecek apakah po_no hasil ekstraksi sudah ada (field po_no_sudah_ada).
-export function ocrExtractPO(file: File, badanUsahaKode?: string) {
+export function statusOcrPO(token: string) {
+  return request<POOcrStatusOut>(`/po/ocr/status?token=${encodeURIComponent(token)}`);
+}
+
+// Dua-fase (pola uploadBAPNota, Aturan #22): server balas token SEKETIKA, OCR
+// jalan di latar; kita tanya status tiap 2 detik sampai selesai -- supaya koneksi
+// tidak ditahan selama OCR lalu diputus Cloudflare (~100 dtk) seperti sebelumnya.
+// 18 Des 2026: batas 5 -> 20 menit (sama dgn BATAS_OCR_PO_MENIT di routers/po.py) --
+// PDF PO 3 halaman bisa >6 menit. onProgres menerima teks kemajuan untuk tombol.
+const OCR_PO_BATAS_MENIT = 20;
+
+export async function ocrExtractPO(
+  file: File,
+  badanUsahaKode?: string,
+  onProgres?: (teks: string) => void,
+): Promise<POOcrOut> {
   const form = new FormData();
   form.append("file", file);
   if (badanUsahaKode) form.append("badan_usaha_kode", badanUsahaKode);
-  return request<POOcrOut>("/po/ocr", { method: "POST", body: form });
+  const awal = await request<POOcrJobOut>("/po/ocr", { method: "POST", body: form });
+  const tenggat = Date.now() + OCR_PO_BATAS_MENIT * 60 * 1000;
+  while (Date.now() < tenggat) {
+    const st = await statusOcrPO(awal.token);
+    if (st.status === "selesai" && st.hasil) return st.hasil;
+    if (st.status === "gagal") throw new ApiError(422, st.error || "PO gagal dibaca mesin OCR.");
+    if (onProgres && st.progres) onProgres(st.progres);
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new ApiError(
+    504,
+    `PO sudah diunggah tapi pembacaannya belum selesai setelah ${OCR_PO_BATAS_MENIT} menit. Coba unggah ulang.`,
+  );
 }
 
 // ---------- BAP ----------

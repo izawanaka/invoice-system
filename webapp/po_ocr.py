@@ -81,12 +81,34 @@ def baca_po_detail(bagian):
     return ocr_doc.baca_po_detail(bagian)
 
 
-def ekstrak_po(filename, data):
+def _baca_po_bertahap(bagian, progres=None):
+    """18 Des 2026: hasilnya SAMA dengan ocr_doc.baca_po_detail(), tapi halaman dikirim
+    ke mesin OCR satu per satu supaya layar bisa menampilkan "halaman X dari N".
+    ocr_doc.py tidak diubah (dipakai juga oleh bot Telegram). Tanpa progres -> jalur lama."""
+    if progres is None:
+        return baca_po_detail(bagian)
+    import base64
+    import ocr_parser
+    halaman = []
+    for i, b in enumerate(bagian, 1):
+        progres(i, len(bagian))
+        halaman.append(ocr_doc.panggil_mesin_ocr(base64.b64decode(b["source"]["data"])))
+    d = ocr_parser.baca_dokumen(halaman)
+    if isinstance(d, list):
+        d = d[0]
+    if d.get("jenis") != "PO":
+        return {"po_no": None, "customer": None, "tanggal_iso": None, "site_tebakan": None,
+                "items": [], "total_qty": None, "satuan": None, "harga_satuan": None,
+                "total_nilai": None, "catatan_keraguan": "Dokumen ini sepertinya bukan PO"}
+    return d
+
+
+def ekstrak_po(filename, data, progres=None):
     """Titik masuk dipakai router webapp/routers/po.py (endpoint POST /po/ocr).
     Kembalikan dict siap dipetakan ke schemas.POOcrOut. TIDAK menyentuh DB/file
     state apa pun -- murni pratinjau ekstraksi."""
     bagian = ocr_doc.bagian_dari_berkas(filename, data)
-    ocr = baca_po_detail(bagian)
+    ocr = _baca_po_bertahap(bagian, progres)
 
     site_tebakan = ocr.get("site_tebakan") or ""
     site_saran, site_status = pt_site.resolve_site(ocr.get("customer") or "", site_tebakan)
