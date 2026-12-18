@@ -68,6 +68,20 @@ async def upload_faktur_pajak(
         arsip_path = None
         print(f"  PERINGATAN: gagal mengarsipkan faktur pajak {no_invoice} secara lokal: {e}")
 
+    # Simpan metadata lokal (nomor faktur dari form + arsip lokal) LEBIH DULU,
+    # sebelum menunggu Paperless. Kalau Paperless lambat dan upload diselesaikan
+    # lewat /faktur-pajak/status (status_poll), nomor & arsip tetap tersimpan dan
+    # tidak "bolong" -- kasus Inv 107/IX/Sebakis/2026 (28 Sep 2026).
+    _cur_meta = conn.cursor()
+    _cur_meta.execute(
+        "UPDATE invoices SET no_faktur_pajak = COALESCE(%s, no_faktur_pajak), "
+        "faktur_pajak_path = COALESCE(%s, faktur_pajak_path), "
+        "tahap_dok = CASE WHEN tahap_dok IN ('terbit','ke_konsultan') THEN 'faktur_ada' ELSE tahap_dok END "
+        "WHERE no_invoice = %s",
+        (no_faktur_pajak, arsip_path, no_invoice),
+    )
+    conn.commit()
+
     async with httpx.AsyncClient(timeout=30) as client:
         files = {"file0": (file.filename or "faktur_pajak.pdf", file_bytes, file.content_type or "application/pdf")}
         data = {"action": "upload", "badan_usaha_kode": kode, "no_invoice": no_invoice, "judul": judul}
