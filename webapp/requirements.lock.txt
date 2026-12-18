@@ -1,0 +1,44 @@
+# Potret versi pasti dari image produksi yang terbukti menghasilkan invoice benar.
+# Diambil dari: docker run deploy-invoice-api:latest -> pip freeze (7 Okt 2026)
+# TUJUAN: mengunci BENTUK invoice. reportlab menggambar PDF; versi yang berbeda
+# menggeser kolom, baris, dan metrik font. Jangan ubah tanpa membandingkan hasil PDF.
+# Satu-satunya yang dinaikkan dari potret: PyJWT 2.13.0 -> 2.14.0 (CVE-2026-102268,
+# CRITICAL, jalur autentikasi). PyJWT tidak menggambar apa pun.
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.14.2
+bcrypt==4.0.1
+certifi==2026.7.22
+cffi==2.1.1
+charset-normalizer==3.5.1
+click==8.5.0
+cryptography==50.0.1
+dnspython==2.8.0
+email-validator==2.3.0
+et_xmlfile==2.0.0
+fastapi==0.141.1
+h11==0.16.0
+httpcore==1.0.9
+httptools==0.8.0
+httpx==0.28.1
+idna==3.19
+openpyxl==3.1.5
+passlib==1.7.4
+pillow==12.3.0
+psycopg2-binary==2.9.12
+pycparser==3.0
+pydantic==2.13.5
+pydantic_core==2.46.5
+PyJWT==2.14.0
+pypdf==6.16.2
+python-dotenv==1.2.3
+python-multipart==0.0.32
+PyYAML==6.0.3
+reportlab==4.5.1
+starlette==1.6.0
+typing_extensions==4.16.0
+typing-inspection==0.4.4
+uvicorn==0.52.4
+uvloop==0.22.1
+watchfiles==1.2.0
+websockets==17.1
