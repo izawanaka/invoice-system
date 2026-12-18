@@ -17,7 +17,7 @@ Prefix /pembayaran (beda dari /invoices yang route-nya greedy).
   POST   /pembayaran/{no_invoice}     -> catat 1 cicilan (atau lunaskan sisa)
   DELETE /pembayaran/hapus/{bayar_id} -> hapus 1 baris cicilan (koreksi)
 """
-from datetime import date as date_cls
+from datetime import date as date_cls, timedelta
 from typing import Optional
 
 import settings  # noqa: F401
@@ -106,6 +106,15 @@ def catat_pembayaran(
 ):
     cur = conn.cursor()
     r0 = _ringkas(cur, no_invoice)
+    # IA-01 T-08: validasi sebelum mencatat pembayaran
+    cur.execute("SELECT dibatalkan_at, status FROM invoices WHERE no_invoice = %s", (no_invoice,))
+    batal, status_lama = cur.fetchone()
+    if batal:
+        raise HTTPException(status_code=409, detail="Invoice %s sudah dibatalkan -- tidak bisa dibayar" % no_invoice)
+    if status_lama == "paid" and not r0["daftar"]:
+        raise HTTPException(status_code=409, detail=(
+            "Invoice %s sudah berstatus LUNAS dari data lama (tanpa rincian cicilan) -- "
+            "pembayaran tidak dicatat ulang." % no_invoice))
     if body.lunaskan:
         nominal = r0["sisa"]
         if nominal <= 0:
@@ -114,7 +123,17 @@ def catat_pembayaran(
         if body.nominal is None or float(body.nominal) <= 0:
             raise HTTPException(status_code=400, detail="Nominal pembayaran harus lebih dari 0")
         nominal = round(float(body.nominal), 2)
+        if nominal > r0["sisa"] + 0.5:
+            raise HTTPException(status_code=400, detail=(
+                "Nominal Rp%s melebihi sisa tagihan Rp%s" % (format(nominal, ",.2f"), format(r0["sisa"], ",.2f"))))
     tgl = body.tgl_bayar or date_cls.today().isoformat()
+    try:
+        tgl_d = date_cls.fromisoformat(str(tgl))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Tanggal bayar tidak sah (format YYYY-MM-DD)")
+    if tgl_d > date_cls.today() + timedelta(days=1):  # +1: server UTC, owner WIB
+        raise HTTPException(status_code=400, detail="Tanggal bayar tidak boleh di masa depan")
+    tgl = tgl_d.isoformat()
     cur.execute(
         "INSERT INTO app_invoice_bayar (no_invoice, nominal, tgl_bayar, catatan, created_by) "
         "VALUES (%s, %s, %s, %s, %s) RETURNING id",

@@ -317,7 +317,8 @@ class InvoiceTahapUpdateRequest(BaseModel):
 
 
 class BAPItemIn(BaseModel):
-    no_bap: str
+    # IA-01 T-01 (keputusan owner D-03): huruf, angka, spasi, / . - _ ; maks 60; boleh kosong
+    no_bap: str = Field(pattern=r"^[A-Za-z0-9 /._-]{0,60}$")
     qty: float = Field(gt=0)
 
 
@@ -330,9 +331,11 @@ class InvoiceGenerateRequest(BaseModel):
     sendiri, hanya menulis file input lalu menjalankan skrip yang sudah teruji
     (31 test PASS, lihat 03_progress_log.md #2) via subprocess."""
     badan_usaha_kode: str = Field(description="DKP atau KKS -- lihat GENERATE_INVOICE_SUPPORTED")
-    site: str
-    no_bap: str
-    inv_date: str = Field(description='Format "DD Bulan YYYY" atau "YYYY-MM-DD"')
+    # IA-01 T-01 (D-03): site & nomor BAP dibatasi karakter aman; no_bap gabungan boleh koma
+    site: str = Field(pattern=r"^[A-Za-z0-9 ._-]{1,40}$")
+    no_bap: str = Field(pattern=r"^[A-Za-z0-9 /.,_-]{0,300}$")
+    inv_date: str = Field(description='Format "DD Bulan YYYY" atau "YYYY-MM-DD"',
+                          pattern=r"^(\d{4}-\d{2}-\d{2}|\d{1,2} [A-Za-z]+ \d{4})$")
     items: List[BAPItemIn] = Field(min_length=1, max_length=MAKS_BAP_PER_INVOICE)
     # customer/cust_addr TIDAK lagi diterima dari web utk DKP MAUPUN KKS (31 Jul
     # 2026 -- owner: "desain DKP dan KKS itu 1 dan baku, yang berbeda hanya isinya

@@ -487,11 +487,18 @@ def hapus_bap_nota(
     Dipakai tombol 'Hapus' di Arsip BAP pada wizard Terbit Invoice. TIDAK
     menyentuh invoice/PO -- hanya membuang arsip nota yang keliru."""
     cur = conn.cursor()
-    cur.execute("SELECT nota_pdf_path, no_bap FROM app_bap_nota WHERE id = %s", (nota_id,))
+    cur.execute("SELECT nota_pdf_path, no_bap, dipakai_invoice FROM app_bap_nota WHERE id = %s", (nota_id,))
     row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Nota BAP tidak ditemukan")
-    nota_path, no_bap = row
+    nota_path, no_bap, dipakai_invoice = row
+    # IA-01 T-04: BAP yang sudah menjadi dasar invoice adalah bukti tagihan -- tidak boleh dihapus.
+    if dipakai_invoice:
+        raise HTTPException(
+            status_code=409,
+            detail=(f"BAP ini sudah dipakai untuk invoice {dipakai_invoice} -- tidak bisa dihapus. "
+                    f"Batalkan invoicenya dulu bila BAP memang salah."),
+        )
     cur.execute("DELETE FROM app_bap_nota WHERE id = %s", (nota_id,))
     log_audit(conn, user.id, "hapus_bap_nota", "app_bap_nota", nota_id, {"no_bap": no_bap})
     conn.commit()

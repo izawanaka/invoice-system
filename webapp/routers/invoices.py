@@ -29,6 +29,8 @@ router = APIRouter(prefix="/invoices", tags=["invoices"])
 # lock proses ini. Kalau nanti dipakai banyak orang sekaligus, ini perlu diganti
 # jadi antrian per-badan-usaha yang sesungguhnya.
 _generate_lock = threading.Lock()
+# IA-01 T-09: batas waktu skrip terbit (normalnya beberapa detik).
+_BATAS_SKRIP_DETIK = 300
 
 _TRACKER_REFRESH_INV = {
     "DKP": {"file": config.PO_FILE, "qty": "total_kg", "used": "used_kg", "price": "rp_kg", "unit": "kg"},
@@ -130,7 +132,12 @@ def _tolak_bap_sudah_dipakai(body: schemas.InvoiceGenerateRequest):
         dipakai = []
         if nomor:
             cur.execute("SELECT DISTINCT no_bap FROM bap WHERE no_bap = ANY(%s)", (nomor,))
-            dipakai = sorted({r[0] for r in cur.fetchall()})
+            dipakai = {r[0] for r in cur.fetchall()}
+            # IA-01 T-06: ledger `bap` lama tidak lengkap -> cek juga baris invoice yang belum batal
+            cur.execute(
+                "SELECT DISTINCT ii.no_bap FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id "
+                "WHERE ii.no_bap = ANY(%s) AND i.dibatalkan_at IS NULL", (nomor,))
+            dipakai = sorted(dipakai | {r[0] for r in cur.fetchall()})
         nota_dipakai = []
         if nota_ids:
             cur.execute("SELECT DISTINCT dipakai_invoice FROM app_bap_nota WHERE id = ANY(%s) AND dipakai_invoice IS NOT NULL", (nota_ids,))
@@ -307,7 +314,8 @@ def batalkan_invoice(
 ):
     cur = conn.cursor()
     cur.execute(
-        "SELECT i.id, i.badan_usaha_id, bu.kode, i.dibatalkan_at, i.seq_no, i.no_faktur_pajak "
+        "SELECT i.id, i.badan_usaha_id, bu.kode, i.dibatalkan_at, i.seq_no, i.no_faktur_pajak, "
+        "i.status, i.tahap_dok "
         "FROM invoices i JOIN badan_usaha bu ON bu.id = i.badan_usaha_id "
         "WHERE i.no_invoice = %s",
         (no_invoice,),
@@ -315,9 +323,27 @@ def batalkan_invoice(
     row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail=f"Invoice {no_invoice} tidak ditemukan")
-    invoice_id, badan_usaha_id, kode, sudah_batal, seq_no, no_faktur_pajak = row
+    invoice_id, badan_usaha_id, kode, sudah_batal, seq_no, no_faktur_pajak, status_bayar, tahap_dok = row
     if sudah_batal:
         raise HTTPException(status_code=409, detail=f"Invoice {no_invoice} sudah dibatalkan sebelumnya")
+
+    # IA-01 T-03 (keputusan owner D-02, 18 Des 2026):
+    # (a) invoice yang sudah ada pembayaran -- cicilan atau lunas -- TIDAK boleh dibatalkan
+    #     siapa pun; hapus dulu catatan pembayarannya lewat menu Pelunasan (owner).
+    cur.execute("SELECT COUNT(*) FROM app_invoice_bayar WHERE no_invoice = %s", (no_invoice,))
+    ada_bayar = cur.fetchone()[0] > 0
+    if ada_bayar or status_bayar in ("paid", "sebagian"):
+        raise HTTPException(
+            status_code=409,
+            detail=(f"Invoice {no_invoice} sudah tercatat ada pembayaran -- tidak bisa dibatalkan. "
+                    f"Owner harus menghapus catatan pembayarannya dulu di menu Pelunasan."),
+        )
+    # (b) invoice yang sudah TERKIRIM ke customer hanya boleh dibatalkan owner.
+    if tahap_dok == "terkirim" and not user.is_owner:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Invoice {no_invoice} sudah terkirim ke customer -- hanya owner yang boleh membatalkan.",
+        )
 
     # 0) Cek apakah invoice ini yang PALING BARU (seq_no tertinggi) utk badan
     #    usaha ini (termasuk invoice lain yang sudah batal) DAN belum punya
@@ -431,6 +457,13 @@ def update_payment_status(
     """UPDATE terarah WHERE no_invoice=..., assert rowcount==1 -- pola yang sama
     dipakai skrip invoice existing utk perubahan data finansial (lihat
     01_architecture_flow.md Alur B). TIDAK ada query bebas / bulk update."""
+    # IA-01 T-08: jalur lama ini menimpa status tanpa melihat cicilan (app_invoice_bayar)
+    # sehingga dua sumber status bisa bertabrakan. Tidak dipakai frontend; dimatikan.
+    # Kode di bawah sengaja dibiarkan (tidak terjangkau) supaya mudah dipulihkan.
+    raise HTTPException(
+        status_code=410,
+        detail="Endpoint lama ini sudah tidak dipakai. Catat pembayaran lewat menu Pelunasan (/pembayaran).",
+    )
     tgl_bayar = body.tgl_bayar
     if body.status == "paid" and tgl_bayar is None:
         tgl_bayar = date_cls.today()
@@ -638,34 +671,67 @@ def generate_invoice(
     acquired = _generate_lock.acquire(timeout=30)
     if not acquired:
         raise HTTPException(status_code=503, detail="Sedang ada proses generate invoice lain, coba lagi sesaat")
+    nota_ditandai = None
     try:
+        # IA-01 T-02: cek ulang DI DALAM lock -- request kembar yang menunggu lock
+        # sekarang melihat invoice yang baru saja terbit dan ditolak 409.
+        _tolak_bap_sudah_dipakai(body)
         with open(ent["input_file"], "w") as f:
             json.dump(payload, f, ensure_ascii=False)
 
         env = {
             **os.environ,
-            "INVOICE_ENV": "sandbox",
+            "INVOICE_ENV": config.ENV,  # IA-01 T-09: label lingkungan yang benar (dulu selalu "sandbox")
             "INVOICE_DATA": config.DATA,
             "INVOICE_OUT": config.OUTPUT_DIR_DKP,
             "INVOICE_OUT_KKS": config.OUTPUT_DIR_KKS,
             "INVOICE_DB": config.DB_NAME or "bisnis_sandbox",
             "INVOICE_SMB": "0",
         }
-        result = subprocess.run(
-            ["python3", ent["script"]], capture_output=True, text=True, env=env, cwd=config.BASE,
-        )
+        try:
+            result = subprocess.run(
+                ["python3", ent["script"]], capture_output=True, text=True, env=env, cwd=config.BASE,
+                timeout=_BATAS_SKRIP_DETIK,  # IA-01 T-09: skrip macet tidak boleh menahan lock selamanya
+            )
+        except subprocess.TimeoutExpired:
+            return schemas.InvoiceGenerateResult(
+                status="error",
+                message=("Proses terbit invoice tidak selesai dalam %d detik dan dihentikan. "
+                         "CEK DULU daftar invoice sebelum mencoba lagi -- invoice mungkin sudah tercatat."
+                         % _BATAS_SKRIP_DETIK),
+                raw_stdout="",
+            )
+
+        stdout = (result.stdout or "").strip()
+        parsed = None
+        for line in stdout.split("\n"):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    parsed = json.loads(line)
+                except Exception:
+                    pass
+
+        # IA-01 T-02: tandai BAP terunggah sbg SUDAH DIPAKAI masih DI DALAM lock,
+        # supaya request berikutnya (BAP tanpa nomor) langsung melihatnya.
+        if body.nota_ids and result.returncode == 0 and parsed and parsed.get("status") == "success":
+            try:
+                m_conn = db_helper.get_conn()
+                try:
+                    mc = m_conn.cursor()
+                    mc.execute("UPDATE app_bap_nota SET dipakai_invoice = %s WHERE id = ANY(%s) AND dipakai_invoice IS NULL",
+                               (parsed.get("inv_no"), list(body.nota_ids)))
+                    nota_ditandai = mc.rowcount
+                    m_conn.commit()
+                finally:
+                    m_conn.close()
+            except Exception as e:
+                print(f"  PERINGATAN: invoice {parsed.get('inv_no')} sukses tapi tandai BAP dipakai gagal: {e}")
+            if nota_ditandai is not None and nota_ditandai != len(set(body.nota_ids)):
+                print(f"  PERINGATAN IA-01: invoice {parsed.get('inv_no')} menandai {nota_ditandai} dari "
+                      f"{len(set(body.nota_ids))} BAP terunggah -- periksa kemungkinan dobel tagih.")
     finally:
         _generate_lock.release()
-
-    stdout = (result.stdout or "").strip()
-    parsed = None
-    for line in stdout.split("\n"):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                parsed = json.loads(line)
-            except Exception:
-                pass
 
     if result.returncode != 0 or parsed is None or parsed.get("status") != "success":
         message = (parsed or {}).get("message") if parsed else None
@@ -724,21 +790,7 @@ def generate_invoice(
     except Exception as e:
         print(f"  PERINGATAN: invoice {parsed.get('inv_no')} sukses tapi audit log gagal: {e}")
 
-    # Tandai BAP terunggah (app_bap_nota) sbg SUDAH DIPAKAI utk invoice ini --
-    # inilah pencegah dobel-tagih utk BAP TANPA nomor (yang tak bisa didedup lewat
-    # tabel `bap`). Koneksi terpisah, setelah invoice sukses.
-    if body.nota_ids:
-        try:
-            m_conn = db_helper.get_conn()
-            try:
-                mc = m_conn.cursor()
-                mc.execute("UPDATE app_bap_nota SET dipakai_invoice = %s WHERE id = ANY(%s) AND dipakai_invoice IS NULL",
-                           (parsed.get("inv_no"), list(body.nota_ids)))
-                m_conn.commit()
-            finally:
-                m_conn.close()
-        except Exception as e:
-            print(f"  PERINGATAN: invoice {parsed.get('inv_no')} sukses tapi tandai BAP dipakai gagal: {e}")
+    # Penandaan BAP terunggah (app_bap_nota) dipindah ke DALAM lock di atas (IA-01 T-02).
 
     # ---- Arsip Paperless (fail-safe, decouple PC): Invoice PDF + BAP nota ----
     # TIDAK pernah menggagalkan generate; Paperless cermin, bukan sumber kebenaran.

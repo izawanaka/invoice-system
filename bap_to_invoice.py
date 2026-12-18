@@ -43,7 +43,9 @@ def next_inv_no(site, date_str):
         pass
 
     candidates = [x for x in (file_last, db_last) if x is not None]
-    last = max(candidates) if candidates else 86
+    if not candidates:  # IA-01 T-24: dulu diam-diam pakai 86; sekarang gagal keras
+        raise RuntimeError("Nomor invoice terakhir tidak terbaca dari DB maupun file counter -- invoice tidak dibuat.")
+    last = max(candidates)
     next_no = last + 1
     from datetime import datetime
     try:
@@ -54,11 +56,11 @@ def next_inv_no(site, date_str):
                 "mei":5,"juni":6,"juli":7,"agustus":8,
                 "september":9,"oktober":10,"november":11,"desember":12}
             parts = date_str.lower().split()
-            month = bulan_map.get(parts[1], datetime.now().month)
+            month = bulan_map[parts[1]]  # IA-01 T-24: bulan tak dikenal = gagal, bukan bulan ini
             year  = int(parts[2])
             dt    = datetime(year, month, int(parts[0]))
-    except:
-        dt = datetime.now()
+    except Exception:
+        raise RuntimeError("Tanggal invoice '%s' tidak terbaca -- invoice tidak dibuat." % date_str)
     roman  = BULAN[dt.month]
     inv_no = f"{next_no:03d}/{roman}/{site}/{dt.year}"
     return inv_no, next_no
@@ -171,28 +173,42 @@ def _ganti_cust_addr(src, cust_addr):
     return re.sub(pola, lambda m: isi, src, count=1, flags=re.MULTILINE | re.DOTALL)
 
 
+def _teks(v):
+    """IA-01 T-01: nilai teks -> literal Python yang aman (kutip & backslash di-escape).
+    Untuk teks biasa hasilnya SAMA PERSIS dengan cara lama f'"{v}"'."""
+    return json.dumps(str(v), ensure_ascii=False)
+
+
+def _angka(v):
+    """IA-01 T-01: hanya angka yang boleh masuk sebagai kode; selain itu gagal keras."""
+    if isinstance(v, bool) or not re.fullmatch(r"-?\d+(\.\d+)?([eE][-+]?\d+)?", str(v)):
+        raise RuntimeError("Nilai angka tidak sah di data invoice: %r" % (v,))
+    return str(v)
+
+
 def patch_and_run(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items, po_splits=None, satuan="kg"):
     with open(INVOICE_SCRIPT) as f:
         src = f.read()
     def replace_var(s, var, new_val):
-        return re.sub(rf'^({var}\s*=\s*).*$', rf'\g<1>{new_val}', s, flags=re.MULTILINE)
-    src = replace_var(src, 'INV_NO',   f'"{inv_no}"')
+        # IA-01 T-01: pengganti lewat lambda -> backslash di nilai tidak ditafsirkan re
+        return re.sub(rf'^({var}\s*=\s*).*$', lambda m: m.group(1) + new_val, s, flags=re.MULTILINE)
+    src = replace_var(src, 'INV_NO',   _teks(inv_no))
     src = replace_var(src, 'INV_DATE', json.dumps(_tgl_indo(inv_date)))
-    src = replace_var(src, 'NO_BAP',   f'"{no_bap}"')
-    src = replace_var(src, 'SITE',     f'"{site}"')
-    src = replace_var(src, 'NO_PO',    f'"{no_po}"')
-    src = replace_var(src, 'CUSTOMER', f'"{customer}"')
+    src = replace_var(src, 'NO_BAP',   _teks(no_bap))
+    src = replace_var(src, 'SITE',     _teks(site))
+    src = replace_var(src, 'NO_PO',    _teks(no_po))
+    src = replace_var(src, 'CUSTOMER', _teks(customer))
     src = _ganti_cust_addr(src, cust_addr)
-    src = replace_var(src, 'SATUAN',   f'"{satuan}"')
+    src = replace_var(src, 'SATUAN',   _teks(satuan))
     if po_splits:
-        splits_str = "[" + ", ".join(f'(\"{p}\", {q})' for p, q in po_splits) + "]"
-        src = re.sub(r'^PO_SPLITS\s*=\s*\[.*?\]', f'PO_SPLITS = {splits_str}',
+        splits_str = "[" + ", ".join(f'({_teks(p)}, {_angka(q)})' for p, q in po_splits) + "]"
+        src = re.sub(r'^PO_SPLITS\s*=\s*\[.*?\]', lambda m: f'PO_SPLITS = {splits_str}',
                      src, flags=re.MULTILINE|re.DOTALL)
     items_str = "[\n"
     for item in items:
-        items_str += f"    ({item[0]}, \"{item[1]}\", {item[2]}, {item[3]}, \"{item[4]}\", {json.dumps(item[5] if len(item) > 5 else str())}),\n"
+        items_str += f"    ({_angka(item[0])}, {_teks(item[1])}, {_angka(item[2])}, {_angka(item[3])}, {_teks(item[4])}, {json.dumps(item[5] if len(item) > 5 else str())}),\n"
     items_str += "]"
-    src = re.sub(r'^ITEMS\s*=\s*\[.*?\]', f'ITEMS = {items_str}',
+    src = re.sub(r'^ITEMS\s*=\s*\[.*?\]', lambda m: f'ITEMS = {items_str}',
                  src, flags=re.MULTILINE|re.DOTALL)
     # Nama file per-lingkungan: sandbox dan produksi TIDAK BOLEH saling menimpa
     tmp = f"/tmp/invoice_run_{config.ENV}.py"
