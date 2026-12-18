@@ -332,7 +332,7 @@ class InvoiceGenerateRequest(BaseModel):
     (31 test PASS, lihat 03_progress_log.md #2) via subprocess."""
     badan_usaha_kode: str = Field(description="DKP atau KKS -- lihat GENERATE_INVOICE_SUPPORTED")
     # IA-01 T-01 (D-03): site & nomor BAP dibatasi karakter aman; no_bap gabungan boleh koma
-    site: str = Field(pattern=r"^[A-Za-z0-9 ._-]{1,40}$")
+    site: str = Field(pattern=r"^[A-Za-z0-9._-][A-Za-z0-9 ._-]{0,39}$")  # IA-01 R-12: tidak boleh diawali spasi
     no_bap: str = Field(pattern=r"^[A-Za-z0-9 /.,_-]{0,300}$")
     inv_date: str = Field(description='Format "DD Bulan YYYY" atau "YYYY-MM-DD"',
                           pattern=r"^(\d{4}-\d{2}-\d{2}|\d{1,2} [A-Za-z]+ \d{4})$")

@@ -35,6 +35,8 @@ WARNING_PCT  = 15   # warning jika sisa PO < 15%
 
 # ── INPUT DATA — edit bagian ini setiap buat invoice baru ────────────────────
 INV_NO      = "087/VI/Jembayan/2026"   # nomor invoice
+TGL_BAP     = ""                       # IA-01 K2-03: tanggal BAP paling awal (header); kosong = tanggal invoice
+TGL_BAP_MAP = {}                       # IA-01 K2-03: {no_bap: "YYYY-MM-DD"} untuk ledger per BAP
 INV_DATE    = "11 Juni 2026"            # tanggal invoice
 NO_BAP      = "047/0606/2026"           # nomor BAP
 SITE        = "Jembayan"               # Jembayan / Suring / Sebakis / Sesayap
@@ -123,9 +125,10 @@ def _parse_tgl(s):
         if "-" in s:
             return datetime.strptime(s, "%Y-%m-%d").date()
         parts = s.lower().split()
-        return datetime(int(parts[2]), bulan_map.get(parts[1], 1), int(parts[0])).date()
+        return datetime(int(parts[2]), bulan_map[parts[1]], int(parts[0])).date()
     except Exception:
-        return datetime.now().date()
+        # IA-01 K2-02: dulu diam-diam jadi "hari ini" / Januari -- sekarang gagal keras
+        raise RuntimeError("Tanggal '%s' tidak terbaca -- invoice tidak dibuat." % s)
 
 
 def format_rp(val):
@@ -454,8 +457,8 @@ def main():
         for _nb, _q in _bap_qty.items():
             cur.execute(
                 "INSERT INTO bap (badan_usaha_id, no_bap, site, tgl_bap, total_qty, satuan, status) "
-                "VALUES (4, %s, %s, %s, %s, 'kg', 'invoiced') ON CONFLICT DO NOTHING",
-                (_nb, SITE, _parse_tgl(INV_DATE), _q)
+                "VALUES (4, %s, %s, %s, %s, %s, 'invoiced') ON CONFLICT DO NOTHING",
+                (_nb, SITE, _parse_tgl(TGL_BAP_MAP.get(_nb) or TGL_BAP or INV_DATE), _q, SATUAN.lower())  # IA-01 K2-03/K2-04
             )
         try:
             inv_seq = int(INV_NO.split("/")[0])
@@ -470,11 +473,12 @@ def main():
         cur.execute(
             "INSERT INTO invoices (badan_usaha_id, no_invoice, seq_no, tgl_invoice, tgl_bap, po_id, no_po, "
             "site, customer, total_qty, satuan, sub_total, dpp, ppn, grand_total, pdf_path, status) "
-            "VALUES (4, %s, %s, CURRENT_DATE, %s, "
+            "VALUES (4, %s, %s, %s, %s, "
             "(SELECT id FROM purchase_orders WHERE po_no=%s AND badan_usaha_id=4 LIMIT 1), "
             "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'generated') "
             "ON CONFLICT (no_invoice) DO NOTHING RETURNING id",
-            (INV_NO, inv_seq, _parse_tgl(INV_DATE), po_utama, NO_PO, SITE, CUSTOMER,
+            # IA-01 K2-01: tgl_invoice = tanggal pilihan (sama dengan PDF), tgl_bap = BAP paling awal
+            (INV_NO, inv_seq, _parse_tgl(INV_DATE), _parse_tgl(TGL_BAP or INV_DATE), po_utama, NO_PO, SITE, CUSTOMER,
              total_qty, SATUAN, sub_total, dpp, vat, grand, filepath)
         )
         _r = cur.fetchone()

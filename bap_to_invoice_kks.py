@@ -5,7 +5,7 @@ import db_helper
 import os
 import config
 
-INPUT_FILE     = config.d("bap_input_kks.json")
+INPUT_FILE     = os.environ.get("INVOICE_INPUT") or config.d("bap_input_kks.json")  # IA-01 S1: web memakai berkas input sendiri per permintaan
 PO_FILE        = config.d("po_tracker_kks.json")
 INV_NO_FILE    = config.d("last_invoice_no_kks.txt")
 OUTPUT_DIR     = config.OUTPUT_DIR_KKS
@@ -149,12 +149,53 @@ def _angka(v):
     return str(v)
 
 
-def patch_and_run(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items, po_splits=None):
+
+def _kunci_dan_cek_bap(bu_id, nomor_bap):
+    """IA-01 S1: SATU penjaga untuk SEMUA jalur terbit (web, bot, multi_bap.py, addpo.py, CLI).
+    1) pg_advisory_lock -> hanya satu proses terbit invoice dalam satu waktu, lintas jalur.
+       Kunci melekat pada koneksi; lepas otomatis saat proses selesai/mati.
+    2) BAP bernomor ditolak bila sudah ada di ledger `bap`, di invoice yang belum batal,
+       atau sedang/sudah dipakai di arsip BAP -- kecuali reservasi milik transaksi ini sendiri
+       (token web di env INVOICE_RESERVASI).
+    Koneksi DIKEMBALIKAN dan harus tetap terbuka sampai skrip selesai."""
+    token = os.environ.get("INVOICE_RESERVASI", "")
+    conn = db_helper.get_conn()
+    conn.autocommit = True
+    cur = conn.cursor()
+    cur.execute("SET lock_timeout = '120s'")
+    cur.execute("SELECT pg_advisory_lock(hashtext('ia01-terbit-invoice'))")
+    nomor = sorted({str(n).strip() for n in nomor_bap if n and str(n).strip()})
+    if nomor:
+        cur.execute("SELECT DISTINCT no_bap FROM bap WHERE badan_usaha_id = %s AND no_bap = ANY(%s)", (bu_id, nomor))
+        dipakai = {r[0] for r in cur.fetchall()}
+        cur.execute("SELECT DISTINCT ii.no_bap FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id "
+                    "WHERE ii.no_bap = ANY(%s) AND i.dibatalkan_at IS NULL", (nomor,))
+        dipakai |= {r[0] for r in cur.fetchall()}
+        cur.execute("SELECT DISTINCT btrim(no_bap) FROM app_bap_nota WHERE btrim(no_bap) = ANY(%s) "
+                    "AND dipakai_invoice IS NOT NULL AND dipakai_invoice <> %s", (nomor, token))
+        dipakai |= {r[0] for r in cur.fetchall()}
+        if dipakai:
+            print(json.dumps({"status": "error", "message":
+                "BAP %s sudah pernah dipakai / sedang diproses untuk invoice lain -- tidak boleh "
+                "ditagih lagi (mencegah dobel tagih)." % ", ".join(sorted(dipakai))}))
+            sys.exit(1)
+    return conn
+
+def patch_and_run(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items, po_splits=None, tgl_bap_map=None):
     with open(INVOICE_SCRIPT) as f:
         src = f.read()
     def replace_var(s, var, new_val):
         # IA-01 T-01: pengganti lewat lambda -> backslash di nilai tidak ditafsirkan re
-        return re.sub(rf'^({var}\s*=\s*).*$', lambda m: m.group(1) + new_val, s, flags=re.MULTILINE)
+        # IA-01 R-17: tepat satu penggantian; nama variabel template berubah = gagal keras
+        hasil, n = re.subn(rf'^({var}\s*=\s*).*$', lambda m: m.group(1) + new_val, s, flags=re.MULTILINE)
+        if n != 1:
+            raise RuntimeError('Template invoice: variabel %s ditemukan %d kali (harus 1).' % (var, n))
+        return hasil
+    def ganti_blok(s, pola, isi, nama, flags):
+        hasil, n = re.subn(pola, lambda m: isi, s, count=1, flags=flags)
+        if n != 1:
+            raise RuntimeError('Template invoice: blok %s tidak ditemukan.' % nama)
+        return hasil
     src = replace_var(src, 'INV_NO',   _teks(inv_no))
     src = replace_var(src, 'INV_DATE', _teks(inv_date))
     src = replace_var(src, 'NO_BAP',   _teks(no_bap))
@@ -163,19 +204,21 @@ def patch_and_run(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, it
     src = replace_var(src, 'CUSTOMER', _teks(customer))
     if po_splits:
         splits_str = "[" + ", ".join(f'({_teks(p)}, {_angka(q)})' for p, q in po_splits) + "]"
-        src = re.sub(r'^PO_SPLITS\s*=\s*\[.*?\]', lambda m: f'PO_SPLITS = {splits_str}',
-                     src, flags=re.MULTILINE|re.DOTALL)
+        src = ganti_blok(src, r'^PO_SPLITS\s*=\s*\[.*?\]', f'PO_SPLITS = {splits_str}', 'PO_SPLITS', re.MULTILINE|re.DOTALL)
     cust_addr_str = "[\n"
     for addr in cust_addr:
         cust_addr_str += f'    {_teks(addr)},\n'
     cust_addr_str += "]"
-    src = re.sub(r'CUST_ADDR\s*=\s*\[.*?\]', lambda m: f'CUST_ADDR = {cust_addr_str}', src, flags=re.MULTILINE|re.DOTALL)
+    src = ganti_blok(src, r'^CUST_ADDR\s*=\s*\[.*?\]', f'CUST_ADDR = {cust_addr_str}', 'CUST_ADDR', re.MULTILINE|re.DOTALL)
     items_str = "[\n"
     for item in items:
         items_str += f"    ({_angka(item[0])}, {_teks(item[1])}, {_angka(item[2])}, {_angka(item[3])}, {_teks(item[4])}, {json.dumps(item[5] if len(item) > 5 else str())}),\n"
     items_str += "]"
-    src = re.sub(r'^ITEMS\s*=\s*\[.*?\]', lambda m: f'ITEMS = {items_str}',
-                 src, flags=re.MULTILINE|re.DOTALL)
+    src = ganti_blok(src, r'^ITEMS\s*=\s*\[.*?\]', f'ITEMS = {items_str}', 'ITEMS', re.MULTILINE|re.DOTALL)
+    # IA-01 K2-03: tanggal BAP (header = paling awal, ledger per nomor BAP)
+    peta = {str(k): str(v) for k, v in (tgl_bap_map or {}).items() if v}
+    src = replace_var(src, 'TGL_BAP', _teks(min(peta.values()) if peta else ''))
+    src = replace_var(src, 'TGL_BAP_MAP', json.dumps(peta, ensure_ascii=False))
     # Nama file per-lingkungan: sandbox dan produksi TIDAK BOLEH saling menimpa
     tmp = f"/tmp/invoice_kks_run_{config.ENV}.py"
     with open(tmp, "w") as f:
@@ -375,12 +418,21 @@ def main():
             f"PO {po1.get('po_no')} ({site}) belum punya alamat customer. "
             f"Isi alamat + NPWP di data PO dulu (form Edit PO), baru invoice bisa dibuat."}))
         sys.exit(1)
+    # IA-01 S1: kunci lintas jalur + tolak BAP terpakai SEBELUM nomor invoice diambil
+    _nomor_cek = [b.get("no_bap") for b in bap_items] if bap_items else []
+    _kunci_conn = _kunci_dan_cek_bap(5, _nomor_cek + [no_bap])
     inv_no, next_no = next_inv_no(site, inv_date)
 
     po_list = get_po_list(site)
     qty_list = [float(b["qty_m3"]) for b in bap_items] if bap_items else [qty_m3]
     # Nomor BAP per kiriman (29 Sep 2026); kosong -> pakai nomor BAP header.
     bap_list = [(b.get("no_bap") or no_bap) for b in bap_items] if bap_items else [no_bap]
+    # IA-01 K2-03: tanggal BAP per kiriman (diisi web dari arsip BAP); tidak ada = perilaku lama
+    tgl_bap_map = {}
+    for _b, _k in zip(bap_items, bap_list):
+        _t = str(_b.get("tgl_bap") or "").strip()
+        if _t:
+            tgl_bap_map[_k] = min(_t, tgl_bap_map.get(_k, _t))
     try:
         items, po_splits, order_ref = alokasi_po(
             qty_list, po_list, "total_m3", "used_m3", "rp_m3", bap_list=bap_list)
@@ -388,7 +440,7 @@ def main():
         print(json.dumps({"status":"error","message":str(e)}))
         sys.exit(1)
     no_po = order_ref
-    stdout, stderr, rc = patch_and_run(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items, po_splits)
+    stdout, stderr, rc = patch_and_run(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items, po_splits, tgl_bap_map=tgl_bap_map)
 
     # BUG BESAR (ditemukan 14 Juli 2026 lewat uji nyata owner):
     # Dulu baris ini HANYA memeriksa stderr. Padahal invoice_dkp.py / invoice_kks.py

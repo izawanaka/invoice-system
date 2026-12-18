@@ -105,6 +105,8 @@ def catat_pembayaran(
     user: security.CurrentUser = Depends(security.require_owner),
 ):
     cur = conn.cursor()
+    # IA-01 K1b-2: kunci baris invoice -> bayar ‖ bayar dan bayar ‖ batal berurutan
+    cur.execute("SELECT id FROM invoices WHERE no_invoice = %s FOR UPDATE", (no_invoice,))
     r0 = _ringkas(cur, no_invoice)
     # IA-01 T-08: validasi sebelum mencatat pembayaran
     cur.execute("SELECT dibatalkan_at, status FROM invoices WHERE no_invoice = %s", (no_invoice,))
@@ -160,6 +162,7 @@ def hapus_pembayaran(
     if row is None:
         raise HTTPException(status_code=404, detail="Pembayaran tidak ditemukan")
     no_invoice = row[0]
+    cur.execute("SELECT id FROM invoices WHERE no_invoice = %s FOR UPDATE", (no_invoice,))  # IA-01 K1b-2
     cur.execute("DELETE FROM app_invoice_bayar WHERE id = %s", (bayar_id,))
     r = _ringkas(cur, no_invoice)
     _sinkron_status(cur, no_invoice, r["status"])

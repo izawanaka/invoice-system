@@ -113,6 +113,85 @@ def _wajib_bap_sudah_ada(body: schemas.InvoiceGenerateRequest):
         raise HTTPException(status_code=400, detail="Sebagian BAP terunggah tidak ditemukan lagi (mungkin sudah dihapus) -- unggah ulang BAP-nya.")
 
 
+_BULAN_ID = {"januari": 1, "februari": 2, "maret": 3, "april": 4, "mei": 5, "juni": 6, "juli": 7,
+             "agustus": 8, "september": 9, "oktober": 10, "november": 11, "desember": 12}
+
+
+def _iso_tgl_bap(s):
+    """'04 Desember 2026' / '2026-12-04' -> '2026-12-04'; selain itu None."""
+    s = (s or "").strip()
+    try:
+        if len(s) == 10 and s[4] == "-":
+            return date_cls.fromisoformat(s).isoformat()
+        d, b, y = s.split()
+        return date_cls(int(y), _BULAN_ID[b.lower()], int(d)).isoformat()
+    except Exception:
+        return None
+
+
+def _tgl_bap_per_item(body: schemas.InvoiceGenerateRequest):
+    """IA-01 K2-03: tanggal BAP tiap item dari arsip BAP (app_bap_nota.tanggal).
+    Item bernomor -> nota bernomor sama; item tanpa nomor -> nota tanpa nomor paling awal
+    di antara nota_ids. Tidak ketemu / tidak terbaca -> 400 (tanggal ledger tidak ditebak)."""
+    nota_ids = list(body.nota_ids or [])
+    nomor = [it.no_bap.strip() for it in body.items if it.no_bap and it.no_bap.strip()]
+    c = db_helper.get_conn()
+    try:
+        cur = c.cursor()
+        baris = []
+        if nota_ids:
+            cur.execute("SELECT coalesce(btrim(no_bap), ''), tanggal FROM app_bap_nota WHERE id = ANY(%s)", (nota_ids,))
+            baris += cur.fetchall()
+        if nomor:
+            cur.execute("SELECT btrim(no_bap), tanggal FROM app_bap_nota WHERE btrim(no_bap) = ANY(%s)", (nomor,))
+            baris += cur.fetchall()
+    finally:
+        c.close()
+    peta = {}
+    for nb, tgl in baris:
+        iso = _iso_tgl_bap(tgl)
+        if iso:
+            peta[nb] = min(iso, peta.get(nb, iso))
+    hasil = []
+    for it in body.items:
+        kunci = (it.no_bap or "").strip()
+        iso = peta.get(kunci)
+        if not iso:
+            label = kunci or "(BAP tanpa nomor)"
+            raise HTTPException(status_code=400, detail=(
+                f"Tanggal BAP {label} tidak ditemukan/tidak terbaca di arsip BAP -- "
+                f"periksa tanggal pada unggahan BAP-nya, baru terbitkan invoice."))
+        hasil.append(iso)
+    return hasil
+
+
+def _id_invoice_terakhir():
+    c = db_helper.get_conn()
+    try:
+        cur = c.cursor()
+        cur.execute("SELECT COALESCE(MAX(id), 0) FROM invoices")
+        return cur.fetchone()[0]
+    finally:
+        c.close()
+
+
+def _ubah_nota(sql, params, harus=None, token=None):
+    """IA-01 K1b-1: ubah penanda app_bap_nota di koneksi sendiri + commit.
+    harus = jumlah baris yang WAJIB kena; kurang -> reservasi dibatalkan, 409."""
+    c = db_helper.get_conn()
+    try:
+        cur = c.cursor()
+        cur.execute(sql, params)
+        if harus is not None and cur.rowcount != harus:
+            c.rollback()
+            raise HTTPException(status_code=409, detail=(
+                "Sebagian BAP terunggah sedang/sudah dipakai invoice lain -- muat ulang halaman lalu coba lagi."))
+        c.commit()
+        return cur.rowcount
+    finally:
+        c.close()
+
+
 def _tolak_bap_sudah_dipakai(body: schemas.InvoiceGenerateRequest):
     """Fase 1 -- cegah dobel-invoice dari BAP yang sama. Baris tabel `bap` dibuat
     oleh invoice_dkp.py/_kks.py PADA SAAT invoice sebelumnya terbit (lihat
@@ -158,7 +237,8 @@ def _tolak_bap_sudah_dipakai(body: schemas.InvoiceGenerateRequest):
             status_code=409,
             detail=(
                 f"BAP yang diunggah ini sudah pernah dipakai untuk invoice "
-                f"{', '.join(nota_dipakai)} -- tidak boleh dipakai lagi (mencegah dobel tagih)."
+                f"{', '.join(nota_dipakai)} -- tidak boleh dipakai lagi (mencegah dobel tagih). "
+                f"(Kode PROSES:... = BAP tertahan dari proses terbit yang terputus; owner periksa di daftar BAP tertahan.)"
             ),
         )
 
@@ -315,15 +395,17 @@ def batalkan_invoice(
     cur = conn.cursor()
     cur.execute(
         "SELECT i.id, i.badan_usaha_id, bu.kode, i.dibatalkan_at, i.seq_no, i.no_faktur_pajak, "
-        "i.status, i.tahap_dok "
+        "i.status, i.tahap_dok, (i.resi_id IS NOT NULL OR i.resi_path IS NOT NULL) "
         "FROM invoices i JOIN badan_usaha bu ON bu.id = i.badan_usaha_id "
-        "WHERE i.no_invoice = %s",
+        "WHERE i.no_invoice = %s FOR UPDATE OF i",  # IA-01 K1b-2: batal ganda/bayar serentak menunggu di sini
         (no_invoice,),
     )
     row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail=f"Invoice {no_invoice} tidak ditemukan")
-    invoice_id, badan_usaha_id, kode, sudah_batal, seq_no, no_faktur_pajak, status_bayar, tahap_dok = row
+    invoice_id, badan_usaha_id, kode, sudah_batal, seq_no, no_faktur_pajak, status_bayar, tahap_dok, ada_resi = row
+    # IA-01 K1b-3 (keputusan owner D-14): invoice yang PERNAH terkirim tidak pernah dihapus/direklaim.
+    pernah_terkirim = tahap_dok == "terkirim" or bool(ada_resi)
     if sudah_batal:
         raise HTTPException(status_code=409, detail=f"Invoice {no_invoice} sudah dibatalkan sebelumnya")
 
@@ -356,13 +438,15 @@ def batalkan_invoice(
     nomor_direklaim = (
         seq_no is not None and int(seq_no) == int(max_seq)
         and not no_faktur_pajak and not ada_faktur_pajak
+        and not pernah_terkirim
     )
 
     # 1) Kembalikan qty PO yang terpotong invoice ini (per baris invoice_items,
     #    supaya invoice split >1 PO ikut benar semua -- lihat catatan di
     #    invoice_dkp.py soal kenapa harus per invoice_items, bukan invoices.po_id).
     cur.execute(
-        "SELECT po_id, qty FROM invoice_items WHERE invoice_id = %s AND po_id IS NOT NULL",
+        "SELECT ii.po_id, ii.qty FROM invoice_items ii JOIN purchase_orders po ON po.id = ii.po_id "
+        "WHERE ii.invoice_id = %s ORDER BY po.po_no, ii.id",  # IA-01 S3: urutan kunci PO = urutan terbit
         (invoice_id,),
     )
     po_dikembalikan = []
@@ -660,7 +744,8 @@ def generate_invoice(
         "inv_date": body.inv_date,
         ent["qty_key"]: total_qty,
         "items": [
-            {ent["qty_key"]: it.qty, "no_bap": it.no_bap} for it in body.items
+            {ent["qty_key"]: it.qty, "no_bap": it.no_bap, "tgl_bap": tgl}  # IA-01 K2-03
+            for it, tgl in zip(body.items, _tgl_bap_per_item(body))
         ],
     }
     # customer/cust_addr TIDAK diterima dari web (baik DKP maupun KKS, 31 Jul 2026
@@ -671,12 +756,25 @@ def generate_invoice(
     acquired = _generate_lock.acquire(timeout=30)
     if not acquired:
         raise HTTPException(status_code=503, detail="Sedang ada proses generate invoice lain, coba lagi sesaat")
-    nota_ditandai = None
+    token = None
+    input_file = None
     try:
         # IA-01 T-02: cek ulang DI DALAM lock -- request kembar yang menunggu lock
         # sekarang melihat invoice yang baru saja terbit dan ditolak 409.
         _tolak_bap_sudah_dipakai(body)
-        with open(ent["input_file"], "w") as f:
+        # IA-01 K1b-1: PESAN dulu BAP terunggah sebelum skrip terbit jalan. Kalau
+        # proses putus di tengah (timeout/restart), BAP tetap tertahan -> tidak
+        # bisa ditagih dua kali; owner melepas/mengukuhkan lewat /bap/tertahan.
+        if body.nota_ids:
+            token = "PROSES:" + uuid.uuid4().hex[:12]
+            _ubah_nota(
+                "UPDATE app_bap_nota SET dipakai_invoice = %s WHERE id = ANY(%s) AND dipakai_invoice IS NULL",
+                (token, list(set(body.nota_ids))), harus=len(set(body.nota_ids)), token=token)
+        id_invoice_sebelum = _id_invoice_terakhir()
+        # IA-01 S1: berkas input unik per permintaan -- jalur bot/CLI (multi_bap.py, addpo.py)
+        # yang menulis bap_input*.json bersama tidak bisa menimpa input web.
+        input_file = "%s.web-%s" % (ent["input_file"], uuid.uuid4().hex[:12])
+        with open(input_file, "w") as f:
             json.dump(payload, f, ensure_ascii=False)
 
         env = {
@@ -687,6 +785,8 @@ def generate_invoice(
             "INVOICE_OUT_KKS": config.OUTPUT_DIR_KKS,
             "INVOICE_DB": config.DB_NAME or "bisnis_sandbox",
             "INVOICE_SMB": "0",
+            "INVOICE_RESERVASI": token or "",
+            "INVOICE_INPUT": input_file,  # IA-01 S1: nota milik transaksi ini boleh lolos penjaga skrip
         }
         try:
             result = subprocess.run(
@@ -694,10 +794,12 @@ def generate_invoice(
                 timeout=_BATAS_SKRIP_DETIK,  # IA-01 T-09: skrip macet tidak boleh menahan lock selamanya
             )
         except subprocess.TimeoutExpired:
+            # Reservasi SENGAJA tidak dilepas: status invoice tidak pasti.
             return schemas.InvoiceGenerateResult(
                 status="error",
                 message=("Proses terbit invoice tidak selesai dalam %d detik dan dihentikan. "
-                         "CEK DULU daftar invoice sebelum mencoba lagi -- invoice mungkin sudah tercatat."
+                         "CEK DULU daftar invoice sebelum mencoba lagi -- invoice mungkin sudah tercatat. "
+                         "BAP terunggahnya ditahan; owner melepas/mengukuhkannya di daftar BAP tertahan."
                          % _BATAS_SKRIP_DETIK),
                 raw_stdout="",
             )
@@ -712,25 +814,27 @@ def generate_invoice(
                 except Exception:
                     pass
 
-        # IA-01 T-02: tandai BAP terunggah sbg SUDAH DIPAKAI masih DI DALAM lock,
-        # supaya request berikutnya (BAP tanpa nomor) langsung melihatnya.
-        if body.nota_ids and result.returncode == 0 and parsed and parsed.get("status") == "success":
-            try:
-                m_conn = db_helper.get_conn()
+        sukses = result.returncode == 0 and parsed is not None and parsed.get("status") == "success"
+        if token:
+            if sukses:
+                # IA-01 K1b-1: kukuhkan reservasi -> nomor invoice. Gagal di sini TIDAK
+                # membatalkan invoice yang sudah commit; BAP tetap tertahan (aman).
                 try:
-                    mc = m_conn.cursor()
-                    mc.execute("UPDATE app_bap_nota SET dipakai_invoice = %s WHERE id = ANY(%s) AND dipakai_invoice IS NULL",
-                               (parsed.get("inv_no"), list(body.nota_ids)))
-                    nota_ditandai = mc.rowcount
-                    m_conn.commit()
-                finally:
-                    m_conn.close()
-            except Exception as e:
-                print(f"  PERINGATAN: invoice {parsed.get('inv_no')} sukses tapi tandai BAP dipakai gagal: {e}")
-            if nota_ditandai is not None and nota_ditandai != len(set(body.nota_ids)):
-                print(f"  PERINGATAN IA-01: invoice {parsed.get('inv_no')} menandai {nota_ditandai} dari "
-                      f"{len(set(body.nota_ids))} BAP terunggah -- periksa kemungkinan dobel tagih.")
+                    _ubah_nota("UPDATE app_bap_nota SET dipakai_invoice = %s WHERE dipakai_invoice = %s",
+                               (parsed.get("inv_no"), token))
+                except Exception as e:
+                    print(f"  PERINGATAN IA-01: invoice {parsed.get('inv_no')} sukses tapi BAP tetap tertahan ({token}): {e}")
+            elif (result.returncode != 0 and (parsed or {}).get("status") == "error"
+                  and _id_invoice_terakhir() == id_invoice_sebelum):
+                # Skrip melapor gagal sendiri DAN tidak ada baris invoice baru -> aman dilepas.
+                _ubah_nota("UPDATE app_bap_nota SET dipakai_invoice = NULL WHERE dipakai_invoice = %s", (token,))
+            else:
+                print(f"  PERINGATAN IA-01: hasil skrip tidak jelas -- BAP tetap tertahan ({token}).")
     finally:
+        try:
+            os.remove(input_file)  # IA-01 S1
+        except Exception:
+            pass
         _generate_lock.release()
 
     if result.returncode != 0 or parsed is None or parsed.get("status") != "success":

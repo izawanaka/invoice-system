@@ -509,3 +509,49 @@ def hapus_bap_nota(
     except Exception:
         pass
     return {"deleted": nota_id, "no_bap": no_bap}
+
+
+# ---------- IA-01 K1b-1: BAP tertahan (reservasi PROSES:... dari terbit yang terputus) ----------
+class _KukuhkanReq(BaseModel):
+    no_invoice: str
+
+
+@router.get("/tertahan")
+def daftar_bap_tertahan(conn=Depends(get_db), user: security.CurrentUser = Depends(security.require_owner)):
+    cur = conn.cursor()
+    cur.execute("SELECT id, badan_usaha_kode, no_bap, site, tanggal, dipakai_invoice, created_at FROM app_bap_nota "
+                "WHERE dipakai_invoice LIKE 'PROSES:%%' ORDER BY id")
+    return [{"id": r[0], "badan_usaha_kode": r[1], "no_bap": r[2], "site": r[3], "tanggal": r[4],
+             "token": r[5], "created_at": r[6].isoformat() if r[6] else None} for r in cur.fetchall()]
+
+
+@router.post("/tertahan/{nota_id}/lepas")
+def lepas_bap_tertahan(nota_id: int, conn=Depends(get_db), user: security.CurrentUser = Depends(security.require_owner)):
+    """Owner sudah memastikan TIDAK ada invoice yang terbit dari BAP ini -> BAP bebas dipakai lagi."""
+    cur = conn.cursor()
+    cur.execute("UPDATE app_bap_nota SET dipakai_invoice = NULL WHERE id = %s AND dipakai_invoice LIKE 'PROSES:%%' "
+                "RETURNING no_bap", (nota_id,))
+    r = cur.fetchone()
+    if not r:
+        raise HTTPException(status_code=404, detail="BAP tertahan tidak ditemukan")
+    log_audit(conn, user.id, "lepas_bap_tertahan", "app_bap_nota", nota_id, {"no_bap": r[0]})
+    conn.commit()
+    return {"ok": True, "id": nota_id}
+
+
+@router.post("/tertahan/{nota_id}/kukuhkan")
+def kukuhkan_bap_tertahan(nota_id: int, body: _KukuhkanReq, conn=Depends(get_db),
+                          user: security.CurrentUser = Depends(security.require_owner)):
+    """Owner sudah menemukan invoice yang terbit dari BAP ini -> tandai dipakai invoice tsb."""
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM invoices WHERE no_invoice = %s AND dibatalkan_at IS NULL", (body.no_invoice,))
+    if not cur.fetchone():
+        raise HTTPException(status_code=400, detail="Invoice %s tidak ada / sudah batal" % body.no_invoice)
+    cur.execute("UPDATE app_bap_nota SET dipakai_invoice = %s WHERE id = %s AND dipakai_invoice LIKE 'PROSES:%%' "
+                "RETURNING no_bap", (body.no_invoice, nota_id))
+    r = cur.fetchone()
+    if not r:
+        raise HTTPException(status_code=404, detail="BAP tertahan tidak ditemukan")
+    log_audit(conn, user.id, "kukuhkan_bap_tertahan", "app_bap_nota", nota_id, {"no_invoice": body.no_invoice})
+    conn.commit()
+    return {"ok": True, "id": nota_id, "no_invoice": body.no_invoice}
