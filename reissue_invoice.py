@@ -50,13 +50,13 @@ def reissue(no_invoice):
     conn = db_helper.get_conn()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, badan_usaha_id, tgl_invoice, no_po, site, customer, grand_total, pdf_path, po_id "
+        "SELECT id, badan_usaha_id, tgl_invoice, no_po, site, customer, grand_total, pdf_path, po_id, satuan "
         "FROM invoices WHERE no_invoice = %s", (no_invoice,))
     inv = cur.fetchone()
     if not inv:
         cur.close(); conn.close()
         raise SystemExit("Invoice %s tidak ditemukan di database" % no_invoice)
-    inv_id, bu_id, tgl_invoice, no_po, site, customer, grand_db, pdf_path, po_id = inv
+    inv_id, bu_id, tgl_invoice, no_po, site, customer, grand_db, pdf_path, po_id, inv_satuan = inv
     cur.execute(
         "SELECT no_bap, deskripsi, qty, harga_sat FROM invoice_items "
         "WHERE invoice_id = %s ORDER BY urutan", (inv_id,))
@@ -93,7 +93,7 @@ def reissue(no_invoice):
 
     res = gen.generate_pdf(
         no_invoice, inv_date, items[0][0], site, no_po,
-        customer, cust_addr, items)
+        customer, cust_addr, items, inv_satuan or "kg")
     filepath = res[0]
     grand = float(res[-1])  # DKP: (fp,sub,dpp,vat,grand) | KKS: (fp,sub,grand)
 

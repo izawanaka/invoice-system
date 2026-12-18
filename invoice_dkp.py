@@ -40,6 +40,7 @@ NO_BAP      = "047/0606/2026"           # nomor BAP
 SITE        = "Jembayan"               # Jembayan / Suring / Sebakis / Sesayap
 NO_PO       = "4500264733"             # nomor PO aktif
 PO_SPLITS   = [("4500264733", 0)]      # [(po_no, qty_kg_untuk_po_ini), ...] -- diisi ulang saat ada split 2 PO
+SATUAN      = "kg"                     # kg / m3 -- ikut satuan PO (Fase 1, 23 Okt)
 CUSTOMER    = "PT. Itci Hutani Manunggal"
 CUST_ADDR   = [
     "Jl. 1519 Simpang Empat Terunen Blok.000",
@@ -131,7 +132,7 @@ def format_rp(val):
     return "Rp{:,.0f}".format(val).replace(",", ".")
 
 
-def generate_pdf(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items):
+def generate_pdf(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, items, satuan="kg"):
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     safe = inv_no.replace("/", "_").replace(" ", "_")
     filepath = os.path.join(OUTPUT_DIR, f"Inv_{safe}.pdf")
@@ -302,7 +303,7 @@ def generate_pdf(inv_no, inv_date, no_bap, site, no_po, customer, cust_addr, ite
             text(cols["desc"]   + 2*mm,  row_y + 2.5*mm, item_desc)  # deskripsi SUDAH memuat nomor PO baris ini (lihat alokasi_po)
             qty_str = "{:,.2f}".format(qty).replace(",","X").replace(".",",").replace("X",".")
             text(cols["qty"]    + 1*mm,  row_y + 2.5*mm, qty_str)
-            text(cols["unit"]   + 6*mm,  row_y + 2.5*mm, "KG",  align="center")
+            text(cols["unit"]   + 6*mm,  row_y + 2.5*mm, satuan.upper(),  align="center")
             text(cols["curr"]   + 6*mm,  row_y + 2.5*mm, "IDR", align="center")
             text(cols["price"]  + 12*mm, row_y + 2.5*mm, "Rp{:,.0f}".format(harga).replace(",","."), align="center")
             text(cols["amount"] + 37*mm, row_y + 2.5*mm, "Rp{:,.0f}".format(amount).replace(",","."), align="right")
@@ -415,7 +416,7 @@ def main():
         print("Generating PDF...")
         filepath, sub_total, dpp, vat, grand = generate_pdf(
             INV_NO, INV_DATE, NO_BAP, SITE, NO_PO,
-            CUSTOMER, CUST_ADDR, ITEMS
+            CUSTOMER, CUST_ADDR, ITEMS, SATUAN
         )
 
         print("-" * 55)
@@ -427,7 +428,7 @@ def main():
         print(f"  No. PO     : {NO_PO}")
         print("-" * 55)
         for item in ITEMS:
-            print(f"  Item {item[0]}     : {item[2]:,} KG x Rp{item[3]:,} = {format_rp(item[2]*item[3])}")
+            print(f"  Item {item[0]}     : {item[2]:,} {SATUAN.upper()} x Rp{item[3]:,} = {format_rp(item[2]*item[3])}")
         print("-" * 55)
         print(f"  Sub Total  : {format_rp(sub_total)}")
         print(f"  DPP (11/12): {format_rp(dpp)}")
@@ -471,10 +472,10 @@ def main():
             "site, customer, total_qty, satuan, sub_total, dpp, ppn, grand_total, pdf_path, status) "
             "VALUES (4, %s, %s, CURRENT_DATE, %s, "
             "(SELECT id FROM purchase_orders WHERE po_no=%s AND badan_usaha_id=4 LIMIT 1), "
-            "%s, %s, %s, %s, 'kg', %s, %s, %s, %s, %s, 'generated') "
+            "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'generated') "
             "ON CONFLICT (no_invoice) DO NOTHING RETURNING id",
             (INV_NO, inv_seq, _parse_tgl(INV_DATE), po_utama, NO_PO, SITE, CUSTOMER,
-             total_qty, sub_total, dpp, vat, grand, filepath)
+             total_qty, SATUAN, sub_total, dpp, vat, grand, filepath)
         )
         _r = cur.fetchone()
         if _r:
@@ -505,10 +506,10 @@ def main():
                 continue
             cur.execute(
                 "INSERT INTO invoice_items (invoice_id, urutan, no_bap, deskripsi, qty, "
-                "satuan, harga_sat, subtotal, po_id) VALUES (%s, %s, %s, %s, %s, 'kg', %s, %s, "
+                "satuan, harga_sat, subtotal, po_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, "
                 "(SELECT id FROM purchase_orders WHERE po_no=%s AND badan_usaha_id=4)) "
                 "ON CONFLICT (invoice_id, urutan) DO NOTHING",
-                (invoice_id, _urut, _nb, _desc, _qty, _harga, _qty * _harga, _po)
+                (invoice_id, _urut, _nb, _desc, _qty, SATUAN, _harga, _qty * _harga, _po)
             )
 
         conn.commit()

@@ -39,13 +39,13 @@ def refresh_po_tracker_json(conn, badan_usaha_id, po_file_path, qty_field, used_
     import json
     cur = conn.cursor()
     cur.execute(
-        "SELECT po_no, site, customer, total_qty, used_qty, harga_satuan, status, cust_addr, payment_terms "
+        "SELECT po_no, site, customer, total_qty, used_qty, harga_satuan, status, cust_addr, payment_terms, satuan "
         "FROM purchase_orders WHERE badan_usaha_id = %s ORDER BY po_no",
         (badan_usaha_id,),
     )
     po_list = []
     for row in cur.fetchall():
-        po_no, site, customer, total_qty, used_qty, harga, status, cust_addr, payment_terms = row
+        po_no, site, customer, total_qty, used_qty, harga, status, cust_addr, payment_terms, satuan = row
         entry = {
             "po_no": po_no,
             "site": site,
@@ -59,6 +59,8 @@ def refresh_po_tracker_json(conn, badan_usaha_id, po_file_path, qty_field, used_
             entry["cust_addr"] = list(cust_addr)
         if payment_terms:
             entry["payment_terms"] = payment_terms
+        if satuan:
+            entry["satuan"] = satuan
         po_list.append(entry)
     cur.close()
     with open(po_file_path, "w") as f:
